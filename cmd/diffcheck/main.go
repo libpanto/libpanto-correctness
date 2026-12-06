@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"io/fs"
@@ -31,6 +33,7 @@ func main() {
 	useGo := flag.Bool("go", false, "compare decoded tree against Go stdlib (net/mail + mime/multipart)")
 	usePython := flag.Bool("python", false, "compare decoded tree against oracles/python_email.py (batch worker)")
 	checkHeaders := flag.Bool("headers", true, "compare unfolded header names and values against oracles")
+	checkEdits := flag.Bool("check-edits", true, "verify edit locality (adding a header preserves untouched sibling bytes and re-parses cleanly)")
 	pyScript := flag.String("python-script", "oracles/python_email.py", "path to python oracle script")
 	reportPath := flag.String("report", "", "write a Markdown summary report to this path")
 	failOnDiff := flag.Bool("fail-on-diff", false, "exit non-zero on oracle discrepancies")
@@ -59,11 +62,11 @@ func main() {
 	start := time.Now()
 	rep := newReportData(panto.Version(), pyVersion, flag.Args(), *strict, *recursive, *stripMboxFrom, *useGo, *usePython)
 	if *usePython {
-		fmt.Printf("libpanto %s | %s (%s) | %s (strict=%v recursive=%v strip_mbox_from=%v go=%v python=%v headers=%v)\n",
-			rep.Version, rep.GoVersion, rep.Platform, rep.PythonVersion, *strict, *recursive, *stripMboxFrom, *useGo, *usePython, *checkHeaders)
+		fmt.Printf("libpanto %s | %s (%s) | %s (strict=%v recursive=%v strip_mbox_from=%v go=%v python=%v headers=%v check_edits=%v)\n",
+			rep.Version, rep.GoVersion, rep.Platform, rep.PythonVersion, *strict, *recursive, *stripMboxFrom, *useGo, *usePython, *checkHeaders, *checkEdits)
 	} else {
-		fmt.Printf("libpanto %s | %s (%s) (strict=%v recursive=%v strip_mbox_from=%v go=%v python=%v headers=%v)\n",
-			rep.Version, rep.GoVersion, rep.Platform, *strict, *recursive, *stripMboxFrom, *useGo, *usePython, *checkHeaders)
+		fmt.Printf("libpanto %s | %s (%s) (strict=%v recursive=%v strip_mbox_from=%v go=%v python=%v headers=%v check_edits=%v)\n",
+			rep.Version, rep.GoVersion, rep.Platform, *strict, *recursive, *stripMboxFrom, *useGo, *usePython, *checkHeaders, *checkEdits)
 	}
 	for _, arg := range flag.Args() {
 		err := filepath.WalkDir(arg, func(path string, d fs.DirEntry, err error) error {
@@ -79,7 +82,7 @@ func main() {
 			if strings.HasPrefix(d.Name(), ".") {
 				return nil
 			}
-			checkFile(path, *strict, *recursive, *stripMboxFrom, *useGo, *checkHeaders, py, *verbose, rep)
+			checkFile(path, *strict, *recursive, *stripMboxFrom, *useGo, *checkHeaders, *checkEdits, py, *verbose, rep)
 			return nil
 		})
 		if err != nil {
@@ -117,7 +120,7 @@ func stripLeadingMboxFrom(raw []byte) []byte {
 	return raw[idx+1:]
 }
 
-func checkFile(path string, strict, recursive, stripMboxFrom, useGo, checkHeaders bool, py *pyWorker, verbose bool, rep *reportData) {
+func checkFile(path string, strict, recursive, stripMboxFrom, useGo, checkHeaders, checkEdits bool, py *pyWorker, verbose bool, rep *reportData) {
 	st := &rep.Stats
 	st.files++
 	raw, err := os.ReadFile(path)
@@ -179,7 +182,15 @@ func checkFile(path string, strict, recursive, stripMboxFrom, useGo, checkHeader
 		}
 	}
 
-	// 4. Counting allocator leak check.
+	// 4. Edit locality invariant: add a header to child 0 (or root), verify untouched
+	// sibling parts stay byte-for-byte identical, and re-parse the modified message.
+	if checkEdits {
+		if editIss := runEditLocalityCheck(doc, snap1, valCode, recursive, st); editIss != "" {
+			issues = append(issues, editIss)
+		}
+	}
+
+	// 5. Counting allocator leak check.
 	allocs, frees := doc.Destroy()
 	if allocs != frees {
 		st.leaks++
@@ -355,6 +366,122 @@ func diffHeaders(pantoHdrs []panto.Header, b oracleNode, oracleName, loc string)
 			if pVals[i] != collapseLinearWS(gVals[i]) {
 				return fmt.Sprintf("%s header %q[%d] value mismatch: panto=%q go=%q", loc, k, i, trunc(pVals[i], 60), trunc(collapseLinearWS(gVals[i]), 60))
 			}
+		}
+	}
+	return ""
+}
+
+func runEditLocalityCheck(doc *panto.Doc, origSnap panto.PartNode, valCode uint32, recursive bool, st *stats) string {
+	childCount := doc.RootChildCount()
+	targetChild := -1
+	if origSnap.Kind == "multipart" && childCount >= 1 {
+		targetChild = 0
+	}
+
+	// Capture untouched sibling bytes before editing child 0.
+	var beforeSiblings [][]byte
+	if targetChild == 0 && childCount >= 2 {
+		beforeSiblings = make([][]byte, childCount-1)
+		for i := 1; i < childCount; i++ {
+			b, code, msg := doc.WriteRootChild(i)
+			if code != panto.StatusOK {
+				return fmt.Sprintf("edit-check: WriteRootChild(%d) before edit failed: %s (%s)", i, panto.StatusString(code), msg)
+			}
+			beforeSiblings[i-1] = b
+		}
+	}
+
+	if code, msg := doc.AddHeader(targetChild, "X-Panto-Edit", "1"); code != panto.StatusOK {
+		return fmt.Sprintf("edit-check: AddHeader failed: %s (%s)", panto.StatusString(code), msg)
+	}
+
+	targetOrig := origSnap
+	if targetChild == 0 && len(origSnap.Children) > 0 {
+		targetOrig = origSnap.Children[0]
+	}
+	var expectedBodySHA string
+	if targetOrig.Kind == "leaf" && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(targetOrig.ContentType)), "message/rfc822") {
+		// Alternate between UTF-8 text (selectAuto -> quoted-printable) and binary with NUL (selectAuto -> base64).
+		var payload []byte
+		if st.files%2 == 0 {
+			payload = []byte("edited caf\xc3\xa9 body\r\n")
+		} else {
+			payload = []byte("edited caf\xc3\xa9 \x00 binary body")
+		}
+		if code, msg := doc.SetBodyDecodedAuto(targetChild, payload); code != panto.StatusOK {
+			return fmt.Sprintf("edit-check: SetBodyDecodedAuto failed: %s (%s)", panto.StatusString(code), msg)
+		}
+		sum := sha256.Sum256(payload)
+		expectedBodySHA = hex.EncodeToString(sum[:])
+	}
+
+	edited, eCode, eMsg := doc.Write(false)
+	if eCode != panto.StatusOK {
+		if valCode == panto.StatusOK {
+			return fmt.Sprintf("edit-check: validate=OK but write after edit failed: %s (%s)", panto.StatusString(eCode), eMsg)
+		}
+		return ""
+	}
+
+	// Verify untouched siblings in the mutated doc still serialize identically.
+	for i := 1; i < len(beforeSiblings)+1; i++ {
+		after, code, msg := doc.WriteRootChild(i)
+		if code != panto.StatusOK {
+			return fmt.Sprintf("edit-check: WriteRootChild(%d) after edit failed: %s (%s)", i, panto.StatusString(code), msg)
+		}
+		if !bytes.Equal(beforeSiblings[i-1], after) {
+			return fmt.Sprintf("edit-check: sibling[%d] bytes changed after editing child 0 (before=%d after=%d)", i, len(beforeSiblings[i-1]), len(after))
+		}
+	}
+
+	// Re-parse the edited output and verify the header is present and siblings still match.
+	doc2, code2, msg2 := panto.Parse(edited, false, recursive)
+	if code2 != panto.StatusOK {
+		return fmt.Sprintf("edit-check: re-parse after edit failed: %s (%s)", panto.StatusString(code2), msg2)
+	}
+	defer func() {
+		a2, f2 := doc2.Destroy()
+		if a2 != f2 {
+			st.leaks++
+		}
+	}()
+
+	snap2 := doc2.Snapshot()
+	if snap2.Kind != origSnap.Kind {
+		return fmt.Sprintf("edit-check: re-parsed kind %s != %s", snap2.Kind, origSnap.Kind)
+	}
+	if len(snap2.Children) != len(origSnap.Children) {
+		return fmt.Sprintf("edit-check: re-parsed child count %d != %d", len(snap2.Children), len(origSnap.Children))
+	}
+	editedNode := snap2
+	if targetChild == 0 && len(snap2.Children) > 0 {
+		editedNode = snap2.Children[0]
+	}
+	foundEditHdr := false
+	for _, h := range editedNode.Headers {
+		if strings.EqualFold(h.Name, "X-Panto-Edit") && h.Value == "1" {
+			foundEditHdr = true
+			break
+		}
+	}
+	if !foundEditHdr {
+		return "edit-check: added X-Panto-Edit header missing after re-parse"
+	}
+	if expectedBodySHA != "" {
+		if editedNode.DecodeStatus != panto.StatusOK {
+			return fmt.Sprintf("edit-check: decode of edited leaf failed: %s", panto.StatusString(editedNode.DecodeStatus))
+		}
+		if editedNode.DecodedSHA256 != expectedBodySHA {
+			return fmt.Sprintf("edit-check: edited leaf decoded sha256 %s != expected %s", editedNode.DecodedSHA256[:12], expectedBodySHA[:12])
+		}
+	}
+	for i := 1; i < len(beforeSiblings)+1; i++ {
+		reparsed, code, msg := doc2.WriteRootChild(i)
+		if code != panto.StatusOK {
+			return fmt.Sprintf("edit-check: re-parsed WriteRootChild(%d) failed: %s (%s)", i, panto.StatusString(code), msg)
+		}
+		if !bytes.Equal(beforeSiblings[i-1], reparsed) {
+			return fmt.Sprintf("edit-check: re-parsed sibling[%d] bytes differ from original (orig=%d reparsed=%d)", i, len(beforeSiblings[i-1]), len(reparsed))
 		}
 	}
 	return ""

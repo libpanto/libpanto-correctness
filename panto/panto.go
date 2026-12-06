@@ -66,6 +66,56 @@ static panto_status_t validate_with_counts(
     *out_warnings = counts[1];
     return st;
 }
+
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    size_t cap;
+} panto_buf_t;
+
+static panto_status_t buf_write_cb(void *ctx, const uint8_t *data, size_t len) {
+    if (len == 0) {
+        return PANTO_OK;
+    }
+    panto_buf_t *b = (panto_buf_t *)ctx;
+    if (b->len + len > b->cap) {
+        size_t new_cap = b->cap == 0 ? 4096 : b->cap * 2;
+        while (new_cap < b->len + len) {
+            new_cap *= 2;
+        }
+        uint8_t *p = (uint8_t *)realloc(b->data, new_cap);
+        if (p == NULL) {
+            return PANTO_ERR_OOM;
+        }
+        b->data = p;
+        b->cap = new_cap;
+    }
+    memcpy(b->data + b->len, data, len);
+    b->len += len;
+    return PANTO_OK;
+}
+
+static panto_status_t write_part_to_buf(
+    const panto_part_t *part,
+    panto_buf_t *out,
+    panto_error_t *err
+) {
+    out->data = NULL;
+    out->len = 0;
+    out->cap = 0;
+    panto_writer_t w;
+    w.struct_size = (uint32_t)sizeof(panto_writer_t);
+    w.ctx = out;
+    w.write = buf_write_cb;
+    panto_status_t st = panto_part_write(part, NULL, w, err);
+    if (st != PANTO_OK) {
+        free(out->data);
+        out->data = NULL;
+        out->len = 0;
+        out->cap = 0;
+    }
+    return st;
+}
 */
 import "C"
 
@@ -202,6 +252,78 @@ func (d *Doc) Write(canonicalize bool) ([]byte, uint32, string) {
 func (d *Doc) Snapshot() PartNode {
 	root := C.panto_doc_root_const(d.raw)
 	return d.snapshotPart(root)
+}
+
+func (d *Doc) RootChildCount() int {
+	root := C.panto_doc_root_const(d.raw)
+	return int(C.panto_part_child_count(root))
+}
+
+// WriteRootChild serializes root's child at idx using panto_part_write() in lossless mode.
+func (d *Doc) WriteRootChild(idx int) ([]byte, uint32, string) {
+	root := C.panto_doc_root_const(d.raw)
+	child := C.panto_part_child_at_const(root, C.size_t(idx))
+	if child == nil {
+		return nil, C.PANTO_ERR_OUT_OF_RANGE, "child index out of range"
+	}
+	var buf C.panto_buf_t
+	var perr C.panto_error_t
+	C.panto_error_init(&perr)
+	st := C.write_part_to_buf(child, &buf, &perr)
+	if st != C.PANTO_OK {
+		return nil, uint32(st), C.GoString(&perr.message[0])
+	}
+	defer C.free(unsafe.Pointer(buf.data))
+	if buf.len == 0 || buf.data == nil {
+		return []byte{}, StatusOK, ""
+	}
+	return C.GoBytes(unsafe.Pointer(buf.data), C.int(buf.len)), StatusOK, ""
+}
+
+// AddHeader appends a header to root (childIdx < 0) or root's child at childIdx.
+func (d *Doc) AddHeader(childIdx int, name, value string) (uint32, string) {
+	target := C.panto_doc_root(d.raw)
+	if childIdx >= 0 {
+		target = C.panto_part_child_at(target, C.size_t(childIdx))
+		if target == nil {
+			return C.PANTO_ERR_OUT_OF_RANGE, "child index out of range"
+		}
+	}
+	nb := []byte(name)
+	vb := []byte(value)
+	var ns, vs C.panto_slice_t
+	if len(nb) > 0 {
+		ns.ptr = (*C.uint8_t)(unsafe.Pointer(&nb[0]))
+		ns.len = C.size_t(len(nb))
+	}
+	if len(vb) > 0 {
+		vs.ptr = (*C.uint8_t)(unsafe.Pointer(&vb[0]))
+		vs.len = C.size_t(len(vb))
+	}
+	var perr C.panto_error_t
+	C.panto_error_init(&perr)
+	st := C.panto_part_header_add(target, ns, vs, &perr)
+	return uint32(st), C.GoString(&perr.message[0])
+}
+
+// SetBodyDecodedAuto replaces a leaf part's body with decoded payload bytes using PANTO_CTE_AUTO.
+func (d *Doc) SetBodyDecodedAuto(childIdx int, payload []byte) (uint32, string) {
+	target := C.panto_doc_root(d.raw)
+	if childIdx >= 0 {
+		target = C.panto_part_child_at(target, C.size_t(childIdx))
+		if target == nil {
+			return C.PANTO_ERR_OUT_OF_RANGE, "child index out of range"
+		}
+	}
+	var ps C.panto_slice_t
+	if len(payload) > 0 {
+		ps.ptr = (*C.uint8_t)(unsafe.Pointer(&payload[0]))
+		ps.len = C.size_t(len(payload))
+	}
+	var perr C.panto_error_t
+	C.panto_error_init(&perr)
+	st := C.panto_part_set_body_decoded(target, ps, C.PANTO_CTE_AUTO, &perr)
+	return uint32(st), C.GoString(&perr.message[0])
 }
 
 func (d *Doc) snapshotPart(p *C.panto_part_t) PartNode {
