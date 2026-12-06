@@ -1,0 +1,18 @@
+MIME-Version: 1.0
+From: sender@example.com
+To: recipient@example.com
+Subject: Starter regression fixture
+Content-Type: multipart/mixed; boundary="starter-boundary-001"
+
+This is a MIME preamble.
+--starter-boundary-001
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+
+Hello caf=C3=A9 world!
+--starter-boundary-001
+Content-Type: application/octet-stream
+Content-Transfer-Encoding: base64
+
+SGVsbG8sIGxpYnBhbnRvIQ==
+--starter-boundary-001--

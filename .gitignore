@@ -1,0 +1,11 @@
+# Downloaded external corpora (fetch via scripts/)
+corpora/
+
+# Build & fuzz artifacts
+bin/
+fuzz/fuzz_*
+fuzz/corpus/
+*.o
+*.a
+*.out
+.DS_Store
