@@ -44,7 +44,9 @@ func main() {
 	}
 
 	var py *pyWorker
+	pyVersion := ""
 	if *usePython {
+		pyVersion = detectPythonVersion()
 		var err error
 		py, err = startPyWorker(*pyScript)
 		if err != nil {
@@ -55,10 +57,14 @@ func main() {
 	}
 
 	start := time.Now()
-	fmt.Printf("libpanto %s (strict=%v recursive=%v strip_mbox_from=%v go=%v python=%v)\n",
-		panto.Version(), *strict, *recursive, *stripMboxFrom, *useGo, *usePython)
-
-	rep := newReportData(panto.Version(), flag.Args(), *strict, *recursive, *stripMboxFrom, *useGo, *usePython)
+	rep := newReportData(panto.Version(), pyVersion, flag.Args(), *strict, *recursive, *stripMboxFrom, *useGo, *usePython)
+	if *usePython {
+		fmt.Printf("libpanto %s | %s (%s) | %s (strict=%v recursive=%v strip_mbox_from=%v go=%v python=%v headers=%v)\n",
+			rep.Version, rep.GoVersion, rep.Platform, rep.PythonVersion, *strict, *recursive, *stripMboxFrom, *useGo, *usePython, *checkHeaders)
+	} else {
+		fmt.Printf("libpanto %s | %s (%s) (strict=%v recursive=%v strip_mbox_from=%v go=%v python=%v headers=%v)\n",
+			rep.Version, rep.GoVersion, rep.Platform, *strict, *recursive, *stripMboxFrom, *useGo, *usePython, *checkHeaders)
+	}
 	for _, arg := range flag.Args() {
 		err := filepath.WalkDir(arg, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {

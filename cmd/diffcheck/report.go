@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -93,8 +94,19 @@ type knownBucket struct {
 	Samples     []string
 }
 
+func detectPythonVersion() string {
+	out, err := exec.Command("python3", "--version").CombinedOutput()
+	if err != nil {
+		return "unknown"
+	}
+	return strings.TrimSpace(string(out))
+}
+
 type reportData struct {
 	Version       string
+	GoVersion     string
+	PythonVersion string
+	Platform      string
 	Inputs        []string
 	Strict        bool
 	Recursive     bool
@@ -110,9 +122,12 @@ type reportData struct {
 	Known          map[string]*knownBucket
 }
 
-func newReportData(version string, inputs []string, strict, recursive, stripMbox, useGo, usePython bool) *reportData {
+func newReportData(version, pyVersion string, inputs []string, strict, recursive, stripMbox, useGo, usePython bool) *reportData {
 	return &reportData{
 		Version:       version,
+		GoVersion:     runtime.Version(),
+		PythonVersion: pyVersion,
+		Platform:      runtime.GOOS + "/" + runtime.GOARCH,
 		Inputs:        inputs,
 		Strict:        strict,
 		Recursive:     recursive,
@@ -203,15 +218,43 @@ func (r *reportData) classifyPyDiff(path string, snap panto.PartNode, pyTree ora
 		)
 		return
 	}
-	if strings.Contains(diff, "children panto=") && goAgrees {
+	if strings.Contains(diff, "decoded sha256") && hasDefect(pyTree, "CloseBoundaryNotFoundDefect") {
 		r.addKnown(
-			"Python: consecutive empty boundaries (Go agrees)",
-			"Back-to-back delimiters enclose empty parts per RFC 2046 Section 5.1.1; libpanto & Go keep them, Python drops them.",
+			"Python: truncated multipart EOF newline trim",
+			"Multipart has no valid closing boundary (CloseBoundaryNotFoundDefect); Python trims a trailing newline at EOF while libpanto preserves exact bytes.",
+			path,
+		)
+		return
+	}
+	if strings.Contains(diff, "header ") && goAgrees && (strings.Contains(diff, "panto=\"\\t") || strings.Contains(diff, "panto=\" ")) {
+		r.addKnown(
+			"Python: leading whitespace after colon fold (Go agrees)",
+			"Header folded immediately after ':'; libpanto preserves folding whitespace per RFC 5322 Section 2.2.3 unfolding while Python strips leading whitespace.",
+			path,
+		)
+		return
+	}
+	if strings.Contains(diff, "children panto=") && (goAgrees || hasEmptyLeafChild(snap)) {
+		r.addKnown(
+			"Python: consecutive empty boundaries",
+			"Back-to-back delimiters enclose empty parts per RFC 2046 Section 5.1.1; libpanto keeps them, Python drops them.",
 			path,
 		)
 		return
 	}
 	r.Unclassified = append(r.Unclassified, diffEntry{Path: path, Detail: "PYDIFF: " + diff})
+}
+
+func hasEmptyLeafChild(n panto.PartNode) bool {
+	for _, c := range n.Children {
+		if c.Kind == "leaf" && len(c.Headers) == 0 && c.DecodedSHA256 == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" {
+			return true
+		}
+		if hasEmptyLeafChild(c) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasDefect(n oracleNode, name string) bool {
@@ -283,7 +326,11 @@ func (r *reportData) writeMarkdown(outPath string) error {
 
 	fmt.Fprintf(&b, "# libpanto Correctness Report (%s)\n\n", statusBadge)
 	fmt.Fprintf(&b, "- **Generated**: %s\n", time.Now().Format(time.RFC3339))
-	fmt.Fprintf(&b, "- **libpanto version**: `%s`\n", r.Version)
+	fmt.Fprintf(&b, "- **libpanto**: `%s` (`%s`)\n", r.Version, r.Platform)
+	fmt.Fprintf(&b, "- **Go**: `%s`\n", r.GoVersion)
+	if r.UsePython {
+		fmt.Fprintf(&b, "- **Python**: `%s`\n", r.PythonVersion)
+	}
 	fmt.Fprintf(&b, "- **Inputs**: `%s`\n", strings.Join(r.Inputs, "`, `"))
 	fmt.Fprintf(&b, "- **Flags**: `strict=%v`, `recursive=%v`, `strip-mbox-from=%v`, `go=%v`, `python=%v`\n",
 		r.Strict, r.Recursive, r.StripMboxFrom, r.UseGo, r.UsePython)
