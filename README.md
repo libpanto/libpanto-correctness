@@ -8,10 +8,11 @@ Tests `libpanto` strictly through its public C99 ABI (`panto.h` + `libpanto.a`) 
   - **Lossless serialization**: `panto_doc_write_to_bytes()` on an untouched document must match the input byte-for-byte.
   - **Validator / Serializer parity**: if `panto_doc_validate()` returns `PANTO_OK`, canonical serialization must also return `PANTO_OK`.
   - **Canonicalize equivalence**: re-parsing the canonicalized output must produce the same entity tree and identical decoded leaf SHA-256 hashes.
+  - **Edit locality** (`-check-edits`, default on): adding a header (and replacing the leaf body via `PANTO_CTE_AUTO`) on one part must leave every untouched sibling part byte-for-byte identical, and re-parsing the modified message must preserve the edit, decoded body SHA-256, and sibling bytes.
 - **Differential oracles**:
   - **Go** (`-go`): in-process Go stdlib (`net/mail`, `mime`, `mime/multipart`, `mime/quotedprintable`, `encoding/base64`).
-  - **Python** (`-python`): persistent `python3 oracles/python_email.py --batch` worker using `email.policy.default`.
-- **Corpora**: starter fixtures in `regressions/`, CPython `test_email` fixtures, and Apache SpamAssassin's public ham/spam corpus.
+  - **Python** (`-python`): persistent `python3 oracles/python_email.py --batch` worker using `email.policy.default` (with base64 transport for exact non-UTF-8 raw header bytes).
+- **Corpora**: starter fixtures in `regressions/`, CPython `test_email` fixtures, Apache SpamAssassin's public ham/spam corpus, and the CMU Enron email dataset (~517k emails).
 
 ## Layout
 
@@ -47,6 +48,9 @@ LIBPANTO_DIR=/path/to/libpanto ./scripts/build.sh
 ```sh
 ./scripts/fetch_cpython_corpus.sh        # ~48 curated RFC edge-case messages
 ./scripts/fetch_spamassassin_corpus.sh   # ~3,250 real ham + hostile spam emails
+./scripts/fetch_enron_corpus.sh          # ~517k corporate emails (~423 MB download, ~1.7 GB extracted)
+# Or extract a local Enron tarball:
+./scripts/fetch_enron_corpus.sh --archive ~/Downloads/enron_mail_20150507.tar.gz
 ```
 
 ## Running `diffcheck`
@@ -67,12 +71,14 @@ LIBPANTO_DIR=/path/to/libpanto ./scripts/build.sh
 
 | Flag | Description |
 |---|---|
-| `-go` | Compare entity tree and decoded leaf SHA-256s against Go stdlib (in-process). |
-| `-python` | Compare entity tree and decoded leaf SHA-256s against `oracles/python_email.py` (persistent batch worker). |
+| `-go` | Compare entity tree, unfolded headers, and decoded leaf SHA-256s against Go stdlib (in-process). |
+| `-python` | Compare entity tree, unfolded headers, and decoded leaf SHA-256s against `oracles/python_email.py` (persistent batch worker). |
+| `-headers` | Compare unfolded header names and values against enabled oracles (default `true`). |
+| `-check-edits` | Run header + leaf body edit-locality and re-parse checks on every file (default `true`). |
 | `-recursive` | Enable `PANTO_PARSE_FLAG_RECURSIVE_MESSAGE` (`message/rfc822` and `message/global`). |
-| `-strip-mbox-from` | Strip a leading Unix mbox `From ` envelope line once after reading each file, before passing bytes to `libpanto`, Go, and Python. |
+| `-strip-mbox-from` | Strip a leading Unix mbox `From ` envelope line (only if line 1 starts with `"From "`) before passing bytes to `libpanto`, Go, and Python. |
 | `-strict` | Parse in `PANTO_PARSE_STRICT` mode instead of `PANTO_PARSE_LENIENT`. |
-| `-report <path>` | Write a grouped Markdown report (scorecard, triage queue, and known differences table). |
+| `-report <path>` | Write a grouped Markdown report (version metadata, scorecard, triage queue, and known differences table). |
 | `-fail-on-diff` | Exit non-zero if any `BOTHDIFF` or unclassified single-oracle diff is found (in addition to hard invariant failures and leaks). |
 | `-v` | Print per-file `OK`, `PARSE`, `GODIFF`, `GOERR`, `PYDIFF`, and `PYERR` lines. |
 
@@ -81,10 +87,12 @@ LIBPANTO_DIR=/path/to/libpanto ./scripts/build.sh
 ### Summary line
 
 ```text
-Summary: files=3299 parse_errors=0 invariant_fails=0 leaks=0 both_diffs=0 unclassified=3 go_diffs=4 (go_errs=38) py_diffs=64 elapsed=1.12s
+libpanto 0.0.0 | go1.25.4 (darwin/arm64) | Python 3.15.1 (strict=false recursive=true strip_mbox_from=true go=true python=true headers=true check_edits=true)
+
+Summary: files=3299 parse_errors=0 invariant_fails=0 leaks=0 both_diffs=0 unclassified=0 go_diffs=4 (go_errs=38) py_diffs=65 elapsed=1.46s
 ```
 
-- **`invariant_fails` & `leaks` (must be `0`)**: Any non-zero value is a **bug in `libpanto`** (lossless mismatch, validator/serializer disagreement, canonical re-parse mismatch, or memory leak).
+- **`invariant_fails` & `leaks` (must be `0`)**: Any non-zero value is a **bug in `libpanto`** (lossless mismatch, validator/serializer disagreement, canonical re-parse mismatch, edit-locality failure, or memory leak).
 - **`both_diffs` (high priority)**: Files where **both Go and Python parsed cleanly and both disagree with `libpanto`**. Treat these as likely `libpanto` bugs until proven otherwise.
 - **`unclassified`**: Single-oracle diffs that do not match any documented rule in `cmd/diffcheck/report.go`. Inspect these to decide whether they are a bug or a known oracle quirk.
 - **`go_diffs` / `py_diffs`**: Total raw disagreements with each oracle (includes already-known policy/oracle differences).
@@ -98,7 +106,7 @@ Summary: files=3299 parse_errors=0 invariant_fails=0 leaks=0 both_diffs=0 unclas
 | `FAIL` | A hard invariant or allocator leak failed on this file. Always printed. |
 | `OK` | All hard invariants and leak checks passed (only printed with `-v`). |
 | `PARSE` | `libpanto` rejected the file (only printed with `-v`). |
-| `GODIFF` / `PYDIFF` | Tree kind, child count, or decoded leaf SHA-256 differed from Go / Python (only printed with `-v`). |
+| `GODIFF` / `PYDIFF` | Tree kind, child count, unfolded header, or decoded leaf SHA-256 differed from Go / Python (only printed with `-v`). |
 | `GOERR` / `PYERR` | The Go or Python oracle itself failed to parse the file (only printed with `-v`). |
 
 ## Interpreting the Markdown Report (`-report report.md`)
