@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"flag"
 	"fmt"
 	"io/fs"
@@ -29,6 +30,7 @@ func main() {
 	stripMboxFrom := flag.Bool("strip-mbox-from", false, "strip a leading mbox 'From ' line before passing input to all parsers")
 	useGo := flag.Bool("go", false, "compare decoded tree against Go stdlib (net/mail + mime/multipart)")
 	usePython := flag.Bool("python", false, "compare decoded tree against oracles/python_email.py (batch worker)")
+	checkHeaders := flag.Bool("headers", true, "compare unfolded header names and values against oracles")
 	pyScript := flag.String("python-script", "oracles/python_email.py", "path to python oracle script")
 	reportPath := flag.String("report", "", "write a Markdown summary report to this path")
 	failOnDiff := flag.Bool("fail-on-diff", false, "exit non-zero on oracle discrepancies")
@@ -71,7 +73,7 @@ func main() {
 			if strings.HasPrefix(d.Name(), ".") {
 				return nil
 			}
-			checkFile(path, *strict, *recursive, *stripMboxFrom, *useGo, py, *verbose, rep)
+			checkFile(path, *strict, *recursive, *stripMboxFrom, *useGo, *checkHeaders, py, *verbose, rep)
 			return nil
 		})
 		if err != nil {
@@ -109,7 +111,7 @@ func stripLeadingMboxFrom(raw []byte) []byte {
 	return raw[idx+1:]
 }
 
-func checkFile(path string, strict, recursive, stripMboxFrom, useGo bool, py *pyWorker, verbose bool, rep *reportData) {
+func checkFile(path string, strict, recursive, stripMboxFrom, useGo, checkHeaders bool, py *pyWorker, verbose bool, rep *reportData) {
 	st := &rep.Stats
 	st.files++
 	raw, err := os.ReadFile(path)
@@ -200,7 +202,7 @@ func checkFile(path string, strict, recursive, stripMboxFrom, useGo bool, py *py
 			if verbose {
 				fmt.Printf("GOERR   %s: %v\n", path, goErr)
 			}
-		} else if goDiff = diffWithOracle(snap1, goTree, "go", false, "root"); goDiff != "" {
+		} else if goDiff = diffWithOracle(snap1, goTree, "go", false, checkHeaders, "root"); goDiff != "" {
 			st.goDiffs++
 			if verbose {
 				fmt.Printf("GODIFF  %s: %s\n", path, goDiff)
@@ -218,7 +220,7 @@ func checkFile(path string, strict, recursive, stripMboxFrom, useGo bool, py *py
 			if verbose {
 				fmt.Printf("PYERR   %s: %v\n", path, pyErr)
 			}
-		} else if pyDiff = diffWithOracle(snap1, pyTree, "python", true, "root"); pyDiff != "" {
+		} else if pyDiff = diffWithOracle(snap1, pyTree, "python", true, checkHeaders, "root"); pyDiff != "" {
 			st.pyDiffs++
 			if verbose {
 				fmt.Printf("PYDIFF  %s: %s\n", path, pyDiff)
@@ -249,7 +251,12 @@ func diffNodes(a, b panto.PartNode, loc string) string {
 	return ""
 }
 
-func diffWithOracle(a panto.PartNode, b oracleNode, oracleName string, messageIsMultipart bool, loc string) string {
+func diffWithOracle(a panto.PartNode, b oracleNode, oracleName string, messageIsMultipart, checkHeaders bool, loc string) string {
+	if checkHeaders {
+		if hdiff := diffHeaders(a.Headers, b, oracleName, loc); hdiff != "" {
+			return hdiff
+		}
+	}
 	if a.Kind == "leaf" && b.Kind == "leaf" {
 		if a.DecodeStatus == panto.StatusOK && !b.DecodeErr && a.DecodedSHA256 != b.DecodedSHA256 {
 			return fmt.Sprintf("%s decoded sha256 panto=%s %s=%s", loc, a.DecodedSHA256[:12], oracleName, b.DecodedSHA256[:12])
@@ -264,9 +271,92 @@ func diffWithOracle(a panto.PartNode, b oracleNode, oracleName string, messageIs
 		return fmt.Sprintf("%s children panto=%d %s=%d", loc, len(a.Children), oracleName, len(b.Children))
 	}
 	for i := range a.Children {
-		if d := diffWithOracle(a.Children[i], b.Children[i], oracleName, messageIsMultipart, fmt.Sprintf("%s[%d]", loc, i)); d != "" {
+		if d := diffWithOracle(a.Children[i], b.Children[i], oracleName, messageIsMultipart, checkHeaders, fmt.Sprintf("%s[%d]", loc, i)); d != "" {
 			return d
 		}
 	}
 	return ""
+}
+
+// collapseLinearWS collapses runs of SP/HTAB into a single space and trims
+// leading/trailing SP/HTAB, matching Go's net/textproto.ReadMIMEHeader folding.
+func collapseLinearWS(s string) string {
+	var out strings.Builder
+	out.Grow(len(s))
+	inWS := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == ' ' || c == '\t' {
+			if !inWS && out.Len() > 0 {
+				out.WriteByte(' ')
+			}
+			inWS = true
+		} else {
+			out.WriteByte(c)
+			inWS = false
+		}
+	}
+	return strings.TrimRight(out.String(), " ")
+}
+
+func diffHeaders(pantoHdrs []panto.Header, b oracleNode, oracleName, loc string) string {
+	// Python oracle provides ordered raw headers (exact RFC 5322 unfolding).
+	if oracleName == "python" {
+		if len(pantoHdrs) != len(b.OrderedHeaders) {
+			return fmt.Sprintf("%s header count panto=%d python=%d", loc, len(pantoHdrs), len(b.OrderedHeaders))
+		}
+		for i, h := range pantoHdrs {
+			oh := b.OrderedHeaders[i]
+			if !strings.EqualFold(h.Name, oh[0]) {
+				return fmt.Sprintf("%s header[%d] name panto=%q python=%q", loc, i, h.Name, oh[0])
+			}
+			// Python oracle base64-encodes exact header bytes (including non-UTF-8 octets).
+			ovBytes, err := base64.StdEncoding.DecodeString(oh[1])
+			if err != nil {
+				return fmt.Sprintf("%s header %q invalid base64 from python oracle: %v", loc, h.Name, err)
+			}
+			// Compare exact unfolded values (trimming trailing SP/HTAB which Python strips on some headers).
+			pv := strings.TrimRight(h.Value, " \t")
+			ov := strings.TrimRight(string(ovBytes), " \t")
+			if pv != ov {
+				return fmt.Sprintf("%s header %q value mismatch: panto=%q python=%q", loc, h.Name, trunc(pv, 60), trunc(ov, 60))
+			}
+		}
+		return ""
+	}
+
+	// Go oracle provides map[lower(name)][]value with net/textproto whitespace collapsing.
+	if b.HeaderMap == nil {
+		return ""
+	}
+	pMap := make(map[string][]string, len(pantoHdrs))
+	for _, h := range pantoHdrs {
+		lk := strings.ToLower(h.Name)
+		pMap[lk] = append(pMap[lk], collapseLinearWS(h.Value))
+	}
+	if len(pMap) != len(b.HeaderMap) {
+		return fmt.Sprintf("%s header key count panto=%d go=%d", loc, len(pMap), len(b.HeaderMap))
+	}
+	for k, pVals := range pMap {
+		gVals, ok := b.HeaderMap[k]
+		if !ok {
+			return fmt.Sprintf("%s header %q missing in go", loc, k)
+		}
+		if len(pVals) != len(gVals) {
+			return fmt.Sprintf("%s header %q count panto=%d go=%d", loc, k, len(pVals), len(gVals))
+		}
+		for i := range pVals {
+			if pVals[i] != collapseLinearWS(gVals[i]) {
+				return fmt.Sprintf("%s header %q[%d] value mismatch: panto=%q go=%q", loc, k, i, trunc(pVals[i], 60), trunc(collapseLinearWS(gVals[i]), 60))
+			}
+		}
+	}
+	return ""
+}
+
+func trunc(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "..."
 }

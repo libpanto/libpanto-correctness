@@ -15,12 +15,14 @@ import (
 )
 
 type oracleNode struct {
-	Kind          string       `json:"kind"`
-	ContentType   string       `json:"content_type"`
-	DecodedSHA256 string       `json:"decoded_sha256"`
-	DecodeErr     bool         `json:"-"`
-	Defects       []string     `json:"defects"`
-	Children      []oracleNode `json:"children"`
+	Kind           string              `json:"kind"`
+	ContentType    string              `json:"content_type"`
+	DecodedSHA256  string              `json:"decoded_sha256"`
+	DecodeErr      bool                `json:"-"`
+	Defects        []string            `json:"defects"`
+	OrderedHeaders [][2]string         `json:"headers"`
+	HeaderMap      map[string][]string `json:"-"`
+	Children       []oracleNode        `json:"children"`
 }
 
 func runGoOracle(raw []byte, recursive bool) (oracleNode, error) {
@@ -42,9 +44,19 @@ func parseGoEntity(raw []byte, recursive bool, depth int) (oracleNode, error) {
 	return buildGoNode(textproto.MIMEHeader(msg.Header), body, recursive, depth)
 }
 
+func extractGoHeaders(hdr textproto.MIMEHeader) map[string][]string {
+	m := make(map[string][]string, len(hdr))
+	for k, vals := range hdr {
+		lk := strings.ToLower(k)
+		m[lk] = append(m[lk], vals...)
+	}
+	return m
+}
+
 func buildGoNode(hdr textproto.MIMEHeader, body []byte, recursive bool, depth int) (oracleNode, error) {
 	ct := hdr.Get("Content-Type")
 	cte := strings.ToLower(strings.TrimSpace(hdr.Get("Content-Transfer-Encoding")))
+	hmap := extractGoHeaders(hdr)
 
 	if ct != "" {
 		mediaType, params, err := mime.ParseMediaType(ct)
@@ -74,6 +86,7 @@ func buildGoNode(hdr textproto.MIMEHeader, body []byte, recursive bool, depth in
 					return oracleNode{
 						Kind:        "multipart",
 						ContentType: ct,
+						HeaderMap:   hmap,
 						Children:    children,
 					}, nil
 				}
@@ -85,6 +98,7 @@ func buildGoNode(hdr textproto.MIMEHeader, body []byte, recursive bool, depth in
 				return oracleNode{
 					Kind:        "message",
 					ContentType: ct,
+					HeaderMap:   hmap,
 					Children:    []oracleNode{child},
 				}, nil
 			}
@@ -95,6 +109,7 @@ func buildGoNode(hdr textproto.MIMEHeader, body []byte, recursive bool, depth in
 	node := oracleNode{
 		Kind:        "leaf",
 		ContentType: ct,
+		HeaderMap:   hmap,
 		DecodeErr:   decErr != nil,
 	}
 	if decErr == nil {

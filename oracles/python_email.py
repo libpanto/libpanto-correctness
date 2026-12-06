@@ -23,7 +23,10 @@ def extract_headers(msg):
     out = []
     for name, raw_val in msg.raw_items():
         unfolded = _UNFOLD_RE.sub(r"\1", raw_val)
-        out.append([name, unfolded])
+        # Preserve exact non-UTF-8 header bytes (stored by Python's email parser
+        # via surrogateescape) by base64-encoding the raw byte sequence.
+        raw_bytes = unfolded.encode("utf-8", "surrogateescape")
+        out.append([name, base64.b64encode(raw_bytes).decode("ascii")])
     return out
 
 
