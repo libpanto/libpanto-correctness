@@ -190,6 +190,14 @@ func (r *reportData) classifyGoDiff(path string, snap panto.PartNode, pyAgrees b
 		)
 		return
 	}
+	if strings.Contains(diff, "header key count") && pyAgrees {
+		r.addKnown(
+			"Go: malformed header line recovery (Python agrees)",
+			"Header block contains an unindented non-header line or space in field name; libpanto & Python stop headers there per RFC 5322, while Go net/textproto skips or accepts it.",
+			path,
+		)
+		return
+	}
 	r.Unclassified = append(r.Unclassified, diffEntry{Path: path, Detail: "GODIFF: " + diff})
 }
 
