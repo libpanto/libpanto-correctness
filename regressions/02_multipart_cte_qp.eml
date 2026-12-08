@@ -1,0 +1,14 @@
+MIME-Version: 1.0
+From: sender@example.com
+To: recipient@example.com
+Subject: Multipart with quoted-printable CTE regression
+Content-Transfer-Encoding: quoted-printable
+Content-Type: multipart/mixed; boundary="cte-qp-boundary-001"
+
+This is a multi-part message in MIME format.
+--cte-qp-boundary-001
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+
+Hello caf=C3=A9 world!
+--cte-qp-boundary-001--

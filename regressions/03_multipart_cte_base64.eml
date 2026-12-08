@@ -1,0 +1,13 @@
+MIME-Version: 1.0
+From: sender@example.com
+To: recipient@example.com
+Subject: Multipart with base64 CTE regression
+Content-Type: multipart/mixed; boundary="cte-b64-boundary-001"
+Content-Transfer-Encoding: base64
+
+--cte-b64-boundary-001
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: base64
+
+PHA+SGVsbG8sIGxpYnBhbnRvITwvcD4=
+--cte-b64-boundary-001--
